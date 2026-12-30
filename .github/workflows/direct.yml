@@ -53,5 +53,5 @@ jobs:
         name: Réveil toujours en marche
         env: { GH_TOKEN: '${{ github.token }}', GH_REPO: '${{ github.repository }}' }
         run: |
-          n=$(gh run list --workflow reveil.yml --limit 10 --json status --jq '[.[]|select(.status!="completed")]|length') || exit 0
-          [ "$n" -gt 0 ] || gh workflow run reveil.yml
+          n=$(gh api "repos/$GH_REPO/actions/workflows/reveil.yml/runs?per_page=10" --jq '[.workflow_runs[]|select(.status!="completed")]|length') || exit 0
+          [ "$n" -gt 0 ] || gh api -X POST "repos/$GH_REPO/actions/workflows/reveil.yml/dispatches" -f ref=main

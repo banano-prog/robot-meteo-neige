@@ -22,7 +22,7 @@ env:
 jobs:
   attendre:
     runs-on: ubuntu-latest
-    environment: { name: attente, deployment: false }
+    environment: attente
     timeout-minutes: 340
     steps:
       - name: Attente puis mise à jour
@@ -32,7 +32,7 @@ jobs:
           if [ "$ESSAIS" -gt 0 ]; then d=120; f=true; else d=$((14100-$(age))); [ $d -lt 1200 ] && d=1200; [ $d -gt 14100 ] && d=14100; f=false; fi
           echo "attente : $((d/60)) min"; sleep $d
           for k in 1 2 3; do
-            gh workflow run direct.yml -f force=$f && sleep 200
+            gh api -X POST "repos/$GH_REPO/actions/workflows/direct.yml/dispatches" -f ref=main -f "inputs[force]=$f" && sleep 200
             a=$(age); echo "données : $((a/60)) min"; [ "$a" -lt 11400 ] && exit 0
             sleep 600
           done; exit 1
@@ -47,4 +47,4 @@ jobs:
           case "$ESSAIS" in ''|*[!0-9]*) ESSAIS=0;; esac
           n=$((ESSAIS>0?ESSAIS-1:0))
           [ "${{ needs.attendre.result }}" = success ] || sleep 600
-          for k in 1 2 3 4 5; do gh workflow run reveil.yml -f essais=$n && exit 0; sleep 60; done; exit 1
+          for k in 1 2 3 4 5; do gh api -X POST "repos/$GH_REPO/actions/workflows/reveil.yml/dispatches" -f ref=main -f "inputs[essais]=$n" && exit 0; sleep 60; done; exit 1
