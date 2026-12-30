@@ -4,7 +4,7 @@ on:
   schedule:
     # un réveil par heure, mais la météo n'est demandée que si les données ont plus de 3 h 10 : donc une fois toutes les 4 heures.
     # Si GitHub saute un réveil, le suivant rattrape une heure après. Dépôt public : minutes gratuites sans limite.
-    - cron: '*/5 * * * *'
+    - cron: '3-58/5 * * * *'
   workflow_dispatch:
     inputs:
       force:
