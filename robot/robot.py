@@ -125,7 +125,7 @@ def main():
         except OSError: ecart = 1.
         if ecart > .006 or not vieux.get('neige'): ecrire(FI, im); n.sauver(); r['image'] = hashlib.md5(im).hexdigest()[:10]; r['octets'] = len(im)
         else: r.update({k: vieux['neige'][k] for k in ('image', 'octets') if k in vieux['neige']})
-        if (vieux.get('neige') or {}).get('photo') != r['photo']: n.sauver()
+        if (vieux.get('neige') or {}).get('photo') != r['photo'] or not os.path.exists(chemin('etat.npz')): n.sauver()
         o['neige'] = r; print('neige', {k: v for k, v in r.items() if k != 'pistes'}, 'changement', round(ecart, 4), round(time.time() - d, 1), 's')
     except Exception as e: mal.append(f'neige : {e}'); traceback.print_exc()
     if o['meteo']: o['fait'] = int(time.time() * 1000) if not mal else vieux.get('fait', int(time.time() * 1000)); o['pannes'] = mal
