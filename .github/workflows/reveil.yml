@@ -1,0 +1,50 @@
+# Réveil : attend que les données aient presque 4 heures, lance la mise à jour, puis lance le réveil suivant. La chaîne ne dépend pas de l'horloge de GitHub.
+# L'environnement « attente » peut porter un délai (Réglages > Environments > attente > Wait timer = 210) : l'attente se fait alors sans occuper de machine.
+name: Réveil
+on:
+  schedule:
+    - cron: '17 */2 * * *'
+  workflow_dispatch:
+    inputs:
+      essais:
+        description: Nombre de tours rapides (2 minutes) pour vérifier la chaîne
+        default: '0'
+permissions:
+  contents: read
+  actions: write
+concurrency:
+  group: reveil
+  cancel-in-progress: false
+env:
+  GH_TOKEN: ${{ github.token }}
+  GH_REPO: ${{ github.repository }}
+  ESSAIS: ${{ inputs.essais || '0' }}
+jobs:
+  attendre:
+    runs-on: ubuntu-latest
+    environment: { name: attente, deployment: false }
+    timeout-minutes: 340
+    steps:
+      - name: Attente puis mise à jour
+        run: |
+          age() { gh api "repos/$GH_REPO/contents/direct.json" -H 'Accept: application/vnd.github.raw' | python3 -c "import json,sys,time;print(int(time.time()-json.load(sys.stdin)['fait']/1000))" || echo 99999; }
+          case "$ESSAIS" in ''|*[!0-9]*) ESSAIS=0;; esac
+          if [ "$ESSAIS" -gt 0 ]; then d=120; f=true; else d=$((14100-$(age))); [ $d -lt 1200 ] && d=1200; [ $d -gt 14100 ] && d=14100; f=false; fi
+          echo "attente : $((d/60)) min"; sleep $d
+          for k in 1 2 3; do
+            gh workflow run direct.yml -f force=$f && sleep 200
+            a=$(age); echo "données : $((a/60)) min"; [ "$a" -lt 11400 ] && exit 0
+            sleep 600
+          done; exit 1
+  suivant:
+    needs: attendre
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Réveil suivant
+        run: |
+          case "$ESSAIS" in ''|*[!0-9]*) ESSAIS=0;; esac
+          n=$((ESSAIS>0?ESSAIS-1:0))
+          [ "${{ needs.attendre.result }}" = success ] || sleep 600
+          for k in 1 2 3 4 5; do gh workflow run reveil.yml -f essais=$n && exit 0; sleep 60; done; exit 1
