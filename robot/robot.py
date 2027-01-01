@@ -97,8 +97,12 @@ class Neige:
         if len(etat) != len(s.Z) + 1 or 'photo' not in info: raise RuntimeError('aucune photo satellite dégagée')
         info['jusqua'] = s.fin; info['faits'] = sorted(info['faits'])[-80:]; info['photos'] = dict(sorted(info['photos'].items())[-20:]); s.etat, s.info = etat, info
         s.sauver = lambda: np.savez_compressed(f, info=json.dumps(info), **{k: np.clip(v * 10, 0, 65535).astype('u2') for k, v in etat.items()})
+    def part(s, c, z):
+        """part de sol blanc : la plus grande entre la vieille neige (qui s'en va par plaques) et la neige tombée depuis la photo, moins sa fonte.
+        Une chute blanchit l'herbe d'un coup : tanh(hauteur / 2,5 z0), z0 = 1 cm, neige neuve à 100 kg/m3 (Niu et Yang, 2007, J. Geophys. Res. 112, D21101). 1 cm : 38 %, 3 cm : 83 %, 5 cm : 96 %."""
+        neuf, _ = N.avancer(z, np.zeros_like(s.etat[c]), s.pts, max(s.info['photo'], s.fin - 20 * J), s.fin); return np.maximum(N.part(s.etat[c]), np.tanh(neuf / 2.5)).astype('f4')  # 1 mm d'eau = 1 cm de neige neuve
     def image(s):
-        t = [N.part(s.etat[f'e{k}']) for k in range(len(s.Z))]; z = s.Z[0]; brut = N.part(s.etat['ep'])
+        t = [s.part(f'e{k}', q) for k, q in enumerate(s.Z)]; z = s.Z[0]; brut = s.part('ep', s.pz)
         w = ~z.hors; ring = (nd.gaussian_filter(np.where(w, t[0], 0), 80 / z.pas) / np.maximum(nd.gaussian_filter(w.astype('f4'), 80 / z.pas), .02))[s.i, s.j]
         # ruban de neige isolé au milieu de l'herbe : couche étroite et mince, la photo (points de 10 m) ne voit pas les touffes et les cailloux qui percent
         fin = np.minimum(brut, .80 + .20 * ring); s.brut, s.ring = brut, ring; pl = nd.gaussian_filter(np.where(s.pd < 90, fin[s.pn], .9), 6 / z.pas)
@@ -108,7 +112,7 @@ class Neige:
         for i, p in enumerate(ST['pistes']):
             k = s.p[:, 3] == i
             if k.any() and p['n'] not in r: k = np.isin(s.p[:, 3], [j for j, q in enumerate(ST['pistes']) if q['n'] == p['n']]); r[p['n']] = [round(float(s.brut[k].mean()) * 100), round(float(s.ring[k].mean()) * 100)]
-        z = s.Z[0]; t = N.part(s.etat['e0']); lim = {}
+        z = s.Z[0]; t = s.part('e0', z); lim = {}
         for n, m in (('soleil', z.nord < -.12), ('ombre', z.nord > .12)):
             m = m & ~z.foret & ~z.hors; b = np.arange(z.alt.min() // 50 * 50, z.alt.max(), 50); v = [t[m & (z.alt >= a) & (z.alt < a + 50)] for a in b]; v = [float(q.mean()) if len(q) > 30 else np.nan for q in v]; ok = [a for a, q in zip(b, v) if np.isfinite(q) and q < .5]; lim[n] = int(ok[-1] + 50) if ok else int(b[0])
         return {'carres': ST['carres'], 'photo': int(s.info['photo'] * 1000), 'jusqua': int(s.fin * 1000), 'pistes': r, 'limite': lim, 'niveaux': [round(float(t[(np.abs(z.alt - p['alt']) < 60) & ~z.hors].mean()) * 100) for p in PTS]}
