@@ -7,7 +7,7 @@ import hashlib, io, json, os, sys, time, traceback, numpy as np
 from PIL import Image
 from scipy import ndimage as nd
 ICI = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, ICI); SITE = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(ICI)
-import meteo_libre as M, neige_satellite as N
+import couche as C, meteo_libre as M, neige_satellite as N
 H, J, NP = 3600, 86400, 512; iso = lambda t: time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(t)); chemin = lambda f: os.path.join(ICI, f)
 def lu(f, d=None):
     try: return json.load(open(f, encoding='utf8'))
@@ -16,6 +16,7 @@ def ecrire(f, o):
     b = o if isinstance(o, bytes) else json.dumps(o, ensure_ascii=False, separators=(',', ':')).encode(); open(f + '.neuf', 'wb').write(b); os.replace(f + '.neuf', f)
 
 ST = json.load(open(chemin('station.json'), encoding='utf8')); PTS = ST['meteo']; FJ = os.path.join(SITE, 'direct.json'); FI = os.path.join(SITE, 'neige.webp')
+REGLES = C.regler(ST); AN0 = 1735689600  # les jours de photo sont comptés depuis le 1er janvier 2025
 
 def meteo():
     o = M.lire_sur({'s': PTS}); f = o['_fautes']; s = o['s']; s['points'] = [{k: v for k, v in p.items()} for p in s['points']]
@@ -61,16 +62,34 @@ class Neige:
     def reserve(s, f, alt, t, damee=False):
         """part de neige vue -> réserve d'eau (mm). Sol tout blanc : hauteur des modèles à cette altitude, au moins 40 mm ; neige damée (500 kg/m3) d'au moins 20 cm : 100 mm"""
         k = min(range(len(s.t)), key=lambda i: abs(s.t[i] - t)); hm = np.interp(alt, [p['alt'] for p in PTS], [(v[2] or 0) * 3. for v in s.h[s.t[k]]]); return np.where(f >= .92, np.maximum(hm, 100 if damee else 40), np.where(damee & (f > .6), 90 * f, N.eau(f))).astype('f4')
+    def autour(s, t0):
+        """part de neige du terrain naturel à moins de 80 m, pour chaque point de piste"""
+        z = s.Z[0]; w = ~z.hors; lisse = lambda a: nd.gaussian_filter(a, 80 / z.pas)
+        return (lisse(np.where(w, t0, 0)) / np.maximum(lisse(w.astype('f4')), .02))[s.i, s.j]
+    def couche(s, etat, q, ok, tour, t):
+        """photo du moment t : met à jour la couche skiable (es, mm d'eau), sa preuve (pr) et le jour de la photo (jo)"""
+        alt = s.p[:, 2]; h = s.h[min(s.t, key=lambda x: abs(x - t))]
+        modele = np.interp(alt, [p['alt'] for p in PTS], [v[2] or 0 for v in h])
+        neuve, _ = N.avancer(s.pz, np.zeros_like(alt), s.pts, t - 10 * J, t)
+        avant = None
+        if 'es' in etat:  # réserve d'avant la photo, menée jusqu'à elle plutôt que jusqu'à maintenant : au plus prudent, sans les chutes suivantes
+            suite, _ = N.avancer(s.pz, np.zeros_like(alt), s.pts, t, s.fin)
+            avant = np.maximum(0, etat['es'] - suite), etat['pr']
+        mm, preuve = C.depart(q, tour, neuve, modele, N.eau(q), avant, REGLES)
+        mm, _ = N.avancer(s.pz, mm, s.pts, t, s.fin); jour = (t - AN0) / J
+        if avant is None:  # points jamais vus : rien n'est prouvé, rien n'est annoncé
+            etat['es'], etat['pr'], etat['jo'] = (np.zeros(len(alt), 'f4') for _ in range(3))
+        for cle, v in (('es', mm), ('pr', preuve), ('jo', jour)): etat[cle] = np.where(ok, v, etat[cle]).astype('f4')
     def suivre(s):
         z0 = s.Z[0]; etat = {}; info = {'faits': [], 'photos': {}, 'jusqua': 0}; f = chemin('etat.npz')
         try: d = np.load(f); etat = {k: d[k].astype('f4') / 10 for k in d.files if k != 'info'}; info = json.loads(str(d['info']))
         except (OSError, KeyError, ValueError): pass
-        neuf = len(etat) != len(s.Z) + 1 or info.get('cle') != [ST['carres'], len(s.p)]
+        s.neuf = neuf = len(etat) != len(s.Z) + 4 or info.get('cle') != [ST['carres'], len(s.p)]
         if neuf: etat = {}; info = {'faits': [], 'photos': {}, 'jusqua': 0, 'cle': [ST['carres'], len(s.p)]}
         else:
-            for k, z in [*enumerate(s.Z), ('p', s.pz)]: etat[f'e{k}'], _ = N.avancer(z, etat[f'e{k}'], s.pts, info['jusqua'], s.fin)
+            for k, z in [*((f'e{k}', z) for k, z in enumerate(s.Z)), ('ep', s.pz), ('es', s.pz)]: etat[k], _ = N.avancer(z, etat[k], s.pts, info['jusqua'], s.fin)
         jours = N.scenes(N.carres(s.Z), s.fin - N.RECUL * J, time.time()); lues = []
-        with N.ThreadPoolExecutor(8) as ex:
+        with N.ThreadPoolExecutor(int(os.environ.get('ROBOT_FILS', 8))) as ex:  # moins de fils = moins de mémoire : 1,5 Go à 8, 0,9 Go à 2
             if neuf: man = [np.ones((NP, NP), bool) for _ in s.Z]
             for d, l in jours.items():  # du plus récent au plus ancien
                 cle = d + ':' + str(len(l))
@@ -87,14 +106,14 @@ class Neige:
                 if v is None: continue
                 (F, t), z = v, s.Z[k]
                 if np.isfinite(F[~z.foret]).mean() < .02: continue
-                G = F.copy(); G[(s.pd < 11) if k == 0 else z.hors] = np.nan; C = N.completer(z, G, z.hors); vu = np.isfinite(F); e, _ = N.avancer(z, s.reserve(C, z.alt, t), s.pts, t, s.fin); ek = f'e{k}'
+                G = F.copy(); G[(s.pd < 11) if k == 0 else z.hors] = np.nan; C_ = N.completer(z, G, z.hors); vu = np.isfinite(F); e, _ = N.avancer(z, s.reserve(C_, z.alt, t), s.pts, t, s.fin); ek = f'e{k}'
                 etat[ek] = np.where(vu, e, etat[ek]) if ek in etat else e
                 if k == 0:
                     a = np.nan_to_num(F, nan=-1); q = nd.maximum_filter(a, 3)[s.i, s.j]; ok = (a[s.i, s.j] >= 0); e, _ = N.avancer(s.pz, s.reserve(q, s.p[:, 2], t, True), s.pts, t, s.fin)
                     if 'ep' not in etat: ring = N.part(etat['e0'])[s.i, s.j]; etat['ep'] = s.reserve(ring, s.p[:, 2], t)
-                    etat['ep'] = np.where(ok, e, etat['ep']); info['photos'][str(int(t))] = round(float(ok.mean()), 3)
+                    s.couche(etat, q, ok, s.autour(C_), t); etat['ep'] = np.where(ok, e, etat['ep']); info['photos'][str(int(t))] = round(float(ok.mean()), 3)
                     if ok.mean() > .5: info['photo'] = max(info.get('photo', 0), t)
-        if len(etat) != len(s.Z) + 1 or 'photo' not in info: raise RuntimeError('aucune photo satellite dégagée')
+        if len(etat) != len(s.Z) + 4 or 'photo' not in info: raise RuntimeError('aucune photo satellite dégagée')
         info['jusqua'] = s.fin; info['faits'] = sorted(info['faits'])[-80:]; info['photos'] = dict(sorted(info['photos'].items())[-20:]); s.etat, s.info = etat, info
         s.sauver = lambda: np.savez_compressed(f, info=json.dumps(info), **{k: np.clip(v * 10, 0, 65535).astype('u2') for k, v in etat.items()})
     def part(s, c, z):
@@ -103,19 +122,19 @@ class Neige:
         neuf, _ = N.avancer(z, np.zeros_like(s.etat[c]), s.pts, max(s.info['photo'], s.fin - 20 * J), s.fin); return np.maximum(N.part(s.etat[c]), np.tanh(neuf / 2.5)).astype('f4')  # 1 mm d'eau = 1 cm de neige neuve
     def image(s):
         t = [s.part(f'e{k}', q) for k, q in enumerate(s.Z)]; z = s.Z[0]; brut = s.part('ep', s.pz)
-        w = ~z.hors; ring = (nd.gaussian_filter(np.where(w, t[0], 0), 80 / z.pas) / np.maximum(nd.gaussian_filter(w.astype('f4'), 80 / z.pas), .02))[s.i, s.j]
+        ring = s.autour(t[0])
         # ruban de neige isolé au milieu de l'herbe : couche étroite et mince, la photo (points de 10 m) ne voit pas les touffes et les cailloux qui percent
         fin = np.minimum(brut, .80 + .20 * ring); s.brut, s.ring = brut, ring; pl = nd.gaussian_filter(np.where(s.pd < 90, fin[s.pn], .9), 6 / z.pas)
         c = [t[0], pl, *t[1:]]; assert len(c) == 4 and all(np.isfinite(q).all() for q in c); a = np.vstack([np.hstack(c[:2]), np.hstack(c[2:])]); b = io.BytesIO(); Image.fromarray(np.round(a * 255).astype('u1'), 'L').convert('RGB').save(b, 'WEBP', quality=46, method=6); s.a = a; return b.getvalue()
     def resume(s):
-        r = {}
+        r = {}; age = s.fin / J - AN0 / J - s.etat['jo']
         for i, p in enumerate(ST['pistes']):
             k = s.p[:, 3] == i
-            if k.any() and p['n'] not in r: k = np.isin(s.p[:, 3], [j for j, q in enumerate(ST['pistes']) if q['n'] == p['n']]); r[p['n']] = [round(float(s.brut[k].mean()) * 100), round(float(s.ring[k].mean()) * 100)]
+            if k.any() and p['n'] not in r: k = np.isin(s.p[:, 3], [j for j, q in enumerate(ST['pistes']) if q['n'] == p['n']]); r[p['n']] = [round(float(s.brut[k].mean()) * 100), round(float(s.ring[k].mean()) * 100), *C.juger(s.etat['es'][k], s.etat['pr'][k], age[k], REGLES)]
         z = s.Z[0]; t = s.part('e0', z); lim = {}
         for n, m in (('soleil', z.nord < -.12), ('ombre', z.nord > .12)):
             m = m & ~z.foret & ~z.hors; b = np.arange(z.alt.min() // 50 * 50, z.alt.max(), 50); v = [t[m & (z.alt >= a) & (z.alt < a + 50)] for a in b]; v = [float(q.mean()) if len(q) > 30 else np.nan for q in v]; ok = [a for a, q in zip(b, v) if np.isfinite(q) and q < .5]; lim[n] = int(ok[-1] + 50) if ok else int(b[0])
-        return {'carres': ST['carres'], 'photo': int(s.info['photo'] * 1000), 'jusqua': int(s.fin * 1000), 'pistes': r, 'limite': lim, 'niveaux': [round(float(t[(np.abs(z.alt - p['alt']) < 60) & ~z.hors].mean()) * 100) for p in PTS]}
+        return {'carres': ST['carres'], 'photo': int(s.info['photo'] * 1000), 'jusqua': int(s.fin * 1000), 'pistes': r, 'couche': {k: REGLES[k] for k in ('seuil_base_cm', 'seuil_herbe_cm')}, 'limite': lim, 'niveaux': [round(float(t[(np.abs(z.alt - p['alt']) < 60) & ~z.hors].mean()) * 100) for p in PTS]}
 
 def main():
     d = time.time(); vieux = lu(FJ, {}) or {}; o = {'version': 1, 'meteo': vieux.get('meteo'), 'neige': vieux.get('neige')}; mal = []
@@ -129,7 +148,7 @@ def main():
         except OSError: ecart = 1.
         if ecart > .006 or not vieux.get('neige'): ecrire(FI, im); n.sauver(); r['image'] = hashlib.md5(im).hexdigest()[:10]; r['octets'] = len(im)
         else: r.update({k: vieux['neige'][k] for k in ('image', 'octets') if k in vieux['neige']})
-        if (vieux.get('neige') or {}).get('photo') != r['photo'] or not os.path.exists(chemin('etat.npz')): n.sauver()
+        if n.neuf or (vieux.get('neige') or {}).get('photo') != r['photo'] or not os.path.exists(chemin('etat.npz')): n.sauver()
         o['neige'] = r; print('neige', {k: v for k, v in r.items() if k != 'pistes'}, 'changement', round(ecart, 4), round(time.time() - d, 1), 's')
     except Exception as e: mal.append(f'neige : {e}'); traceback.print_exc()
     if o['meteo']: o['fait'] = int(time.time() * 1000) if not mal else vieux.get('fait', int(time.time() * 1000)); o['pannes'] = mal
